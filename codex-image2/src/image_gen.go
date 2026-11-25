@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -34,16 +35,17 @@ const (
 var retryable = map[int]bool{429: true, 500: true, 502: true, 503: true, 504: true, 524: true}
 
 type commonArgs struct {
-	modelSelector *imageModelSelector
-	model         string
-	size          string
-	quality       string
-	n             int
-	outDir        string
-	force         bool
-	dryRun        bool
-	maxAttempts   int
-	timeout       time.Duration
+	modelSelector            *imageModelSelector
+	batchManualModelRejected *atomic.Bool
+	model                    string
+	size                     string
+	quality                  string
+	n                        int
+	outDir                   string
+	force                    bool
+	dryRun                   bool
+	maxAttempts              int
+	timeout                  time.Duration
 }
 
 type apiResponse struct {
@@ -154,8 +156,17 @@ func checkOutputs(paths []string, force bool) error {
 	return nil
 }
 
+type imageHTTPError struct {
+	status        int
+	modelRejected bool
+}
+
+func (e imageHTTPError) Error() string {
+	return fmt.Sprintf("API request failed with HTTP %d", e.status)
+}
+
 func doRequest(client *http.Client, makeRequest func() (*http.Request, error), maxAttempts int) ([]byte, error) {
-	var last string
+	var last error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		req, err := makeRequest()
 		if err != nil {
@@ -163,27 +174,32 @@ func doRequest(client *http.Client, makeRequest func() (*http.Request, error), m
 		}
 		resp, err := client.Do(req)
 		if err == nil {
+			status := resp.StatusCode
+			if status == http.StatusForbidden || status == http.StatusNotFound {
+				resp.Body.Close()
+				return nil, imageHTTPError{status: status, modelRejected: true}
+			}
 			body, readErr := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			if readErr != nil {
 				return nil, errors.New("could not read API response")
 			}
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if status >= 200 && status < 300 {
 				return body, nil
 			}
-			last = fmt.Sprintf("API request failed with HTTP %d", resp.StatusCode)
-			if !retryable[resp.StatusCode] || attempt == maxAttempts {
-				return nil, errors.New(last)
+			last = imageHTTPError{status: status, modelRejected: hasExplicitModelError(status, body)}
+			if !retryable[status] || attempt == maxAttempts {
+				return nil, last
 			}
 		} else {
-			last = "API request failed: network error or timeout"
+			last = errors.New("API request failed: network error or timeout")
 			if attempt == maxAttempts {
-				return nil, errors.New(last)
+				return nil, last
 			}
 		}
 		time.Sleep(time.Duration(750*(1<<(attempt-1))) * time.Millisecond)
 	}
-	return nil, errors.New(last)
+	return nil, last
 }
 
 func decodeResponse(raw []byte, client *http.Client) ([][]byte, error) {
@@ -244,6 +260,10 @@ func saveImages(images [][]byte, paths []string) ([]string, error) {
 }
 
 func generate(prompt, out string, args commonArgs) (map[string]any, error) {
+	return generateWithSettings(prompt, out, args, resolveSettings)
+}
+
+func generateWithSettings(prompt, out string, args commonArgs, resolve func(bool) (settings, error)) (map[string]any, error) {
 	if err := validateCommon(args); err != nil {
 		return nil, err
 	}
@@ -251,20 +271,29 @@ func generate(prompt, out string, args commonArgs) (map[string]any, error) {
 	if err := checkOutputs(paths, args.force); err != nil {
 		return nil, err
 	}
-	config, err := resolveSettings(!args.dryRun)
+	config, err := resolve(!args.dryRun)
 	if err != nil {
 		return nil, err
 	}
 	ep := endpoint(config.APIURL, "generations")
-	requestedModel := args.model
-	args.model = selectedImageModel(config, args)
-	payload := map[string]any{"model": args.model, "prompt": prompt, "size": args.size, "quality": args.quality, "n": args.n}
+	model, err := selectedImageModel(config, args)
+	if err != nil {
+		return nil, err
+	}
+	payload := map[string]any{"model": model.id, "prompt": prompt, "size": args.size, "quality": args.quality, "n": args.n}
 	if args.dryRun {
-		return map[string]any{"dry_run": true, "endpoint": ep, "payload": payload, "outputs": paths, "model_selection": requestedModel}, nil
+		return map[string]any{"dry_run": true, "endpoint": ep, "payload": payload, "outputs": paths, "model_selection": model.dryRunSelection()}, nil
 	}
 	key := config.APIKey
 	body, _ := json.Marshal(payload)
 	client := &http.Client{Timeout: args.timeout}
+	manualRejected := args.batchManualModelRejected
+	if model.mode != modelModeManual {
+		manualRejected = nil
+	}
+	if manualRejected != nil && manualRejected.Load() {
+		return nil, errors.New("当前中转已拒绝手填模型，本任务未发送。请在「生图中转」检查权限或改选模型")
+	}
 	raw, err := doRequest(client, func() (*http.Request, error) {
 		req, err := http.NewRequest(http.MethodPost, ep, bytes.NewReader(body))
 		if err == nil {
@@ -274,7 +303,11 @@ func generate(prompt, out string, args commonArgs) (map[string]any, error) {
 		return req, err
 	}, args.maxAttempts)
 	if err != nil {
-		return nil, err
+		var responseErr imageHTTPError
+		if manualRejected != nil && errors.As(err, &responseErr) && responseErr.modelRejected {
+			manualRejected.Store(true)
+		}
+		return nil, model.requestError(err)
 	}
 	images, err := decodeResponse(raw, client)
 	if err != nil {
@@ -284,7 +317,7 @@ func generate(prompt, out string, args commonArgs) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"model": args.model, "size": args.size, "quality": args.quality, "outputs": outputs}, nil
+	return map[string]any{"model": model.id, "size": args.size, "quality": args.quality, "outputs": outputs}, nil
 }
 
 func edit(prompt string, imagePaths []string, mask, out string, args commonArgs) (map[string]any, error) {
@@ -308,11 +341,13 @@ func edit(prompt string, imagePaths []string, mask, out string, args commonArgs)
 		return nil, err
 	}
 	ep := endpoint(config.APIURL, "edits")
-	requestedModel := args.model
-	args.model = selectedImageModel(config, args)
-	fields := map[string]string{"model": args.model, "prompt": prompt, "size": args.size, "quality": args.quality, "n": strconv.Itoa(args.n)}
+	model, err := selectedImageModel(config, args)
+	if err != nil {
+		return nil, err
+	}
+	fields := map[string]string{"model": model.id, "prompt": prompt, "size": args.size, "quality": args.quality, "n": strconv.Itoa(args.n)}
 	if args.dryRun {
-		return map[string]any{"dry_run": true, "endpoint": ep, "fields": fields, "images": imagePaths, "mask": mask, "outputs": paths, "model_selection": requestedModel}, nil
+		return map[string]any{"dry_run": true, "endpoint": ep, "fields": fields, "images": imagePaths, "mask": mask, "outputs": paths, "model_selection": model.dryRunSelection()}, nil
 	}
 	key := config.APIKey
 	var body bytes.Buffer
@@ -363,7 +398,7 @@ func edit(prompt string, imagePaths []string, mask, out string, args commonArgs)
 		return req, err
 	}, args.maxAttempts)
 	if err != nil {
-		return nil, err
+		return nil, model.requestError(err)
 	}
 	images, err := decodeResponse(raw, client)
 	if err != nil {
@@ -373,7 +408,7 @@ func edit(prompt string, imagePaths []string, mask, out string, args commonArgs)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"model": args.model, "size": args.size, "quality": args.quality, "outputs": outputs}, nil
+	return map[string]any{"model": model.id, "size": args.size, "quality": args.quality, "outputs": outputs}, nil
 }
 
 func printJSON(value any) {
@@ -385,7 +420,7 @@ func printJSON(value any) {
 
 func parseCommon(fs *flag.FlagSet, argv []string, args *commonArgs) error {
 	var timeout float64
-	fs.StringVar(&args.model, "model", "auto", "auto prefers listed gpt-image-2.5, then gpt-image-2, then other gpt-image models by ID; falls back to gpt-image-2; or specify an exact model")
+	fs.StringVar(&args.model, "model", "", "指定模型 ID。省略时沿用当前中转，显式指定 auto 时自动发现")
 	args.modelSelector = &imageModelSelector{}
 	fs.StringVar(&args.size, "size", defaultSize, "auto or WIDTHxHEIGHT")
 	fs.StringVar(&args.quality, "quality", defaultQuality, "low, medium, high, or auto")
@@ -398,6 +433,11 @@ func parseCommon(fs *flag.FlagSet, argv []string, args *commonArgs) error {
 	if err := fs.Parse(argv); err != nil {
 		return err
 	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "model" && args.model == "" {
+			args.model = modelModeAuto
+		}
+	})
 	args.timeout = time.Duration(timeout * float64(time.Second))
 	return nil
 }
@@ -493,6 +533,10 @@ func runBatch(argv []string) error {
 	if err := scanner.Err(); err != nil || len(jobs) == 0 {
 		return errors.New("batch input contains no valid jobs")
 	}
+	// 批次内固定使用启动时读取的中转、密钥和模型设置。
+	config, configErr := resolveSettings(!args.dryRun)
+	args.batchManualModelRejected = &atomic.Bool{}
+	resolveBatchSettings := func(bool) (settings, error) { return config, configErr }
 	type result struct {
 		Index int            `json:"index"`
 		OK    bool           `json:"ok"`
@@ -523,7 +567,7 @@ func runBatch(argv []string) error {
 				if job.N != 0 {
 					jobArgs.n = job.N
 				}
-				data, err := generate(strings.TrimSpace(job.Prompt), job.Out, jobArgs)
+				data, err := generateWithSettings(strings.TrimSpace(job.Prompt), job.Out, jobArgs, resolveBatchSettings)
 				results[index] = result{Index: index + 1, OK: err == nil, Data: data}
 				if err != nil {
 					results[index].Error = err.Error()
@@ -564,8 +608,8 @@ func runBatch(argv []string) error {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "Usage: codex-image2 <configure|status|generate|generate-batch|edit> [options]")
-	fmt.Fprintln(os.Stderr, "configure: 打开本地中文配置页；status: 查看配置状态（不显示密钥）")
+	fmt.Fprintln(os.Stderr, "用法：codex-image2 <configure|status|profiles|generate|generate-batch|edit> [选项]")
+	fmt.Fprintln(os.Stderr, "configure 打开本地配置页，status 查看配置状态，profiles 管理生图中转")
 }
 
 func main() {
@@ -578,6 +622,8 @@ func main() {
 		err = runConfigure(os.Args[2:])
 	case "status":
 		err = runStatus(os.Args[2:])
+	case "profiles":
+		err = runProfiles(os.Args[2:])
 	case "_configure-server":
 		err = serveConfiguration()
 	case "generate":

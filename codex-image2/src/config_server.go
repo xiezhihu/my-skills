@@ -113,7 +113,7 @@ func serveConfiguration() error {
 		_ = server.Shutdown(stopCtx)
 	}()
 	printJSON(configureLaunch{URL: "http://" + ui.host + "/#" + ui.token, ExpiresIn: 900})
-	_ = os.Stdout.Close() // Parent can finish; no credentials are ever printed.
+	_ = os.Stdout.Close() // 通知父进程启动完成。
 	err = server.Serve(listener)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -170,24 +170,13 @@ func (s *configurationServer) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		s.shutdown()
 		return
 	}
-	if r.URL.Path == "/api/reveal-key" {
-		// Only an explicit action in the authenticated local page can reveal a
-		// stored key. Status, CLI output and initial HTML never contain it.
-		s.mu.Lock()
-		current, err := s.store.Resolve(true)
-		s.mu.Unlock()
-		if err != nil {
-			writeConfigJSON(w, http.StatusBadRequest, map[string]string{"message": "无法显示已保存的密钥，请重新填写或解锁系统凭据存储"})
-			return
-		}
-		writeConfigJSON(w, http.StatusOK, map[string]string{"api_key": current.APIKey, "api_url": current.APIURL})
-		return
-	}
 	var input struct {
-		APIURL            string `json:"api_url"`
-		APIKey            string `json:"api_key"`
-		ConfirmPaid       bool   `json:"confirm_paid"`
-		ConfirmUnverified bool   `json:"confirm_unverified"`
+		APIURL            string  `json:"api_url"`
+		APIKey            string  `json:"api_key"`
+		ProfileID         *string `json:"profile_id"`
+		ProfileRevision   *string `json:"profile_revision"`
+		ConfirmPaid       bool    `json:"confirm_paid"`
+		ConfirmUnverified bool    `json:"confirm_unverified"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 8192)
 	decoder := json.NewDecoder(r.Body)
@@ -196,28 +185,68 @@ func (s *configurationServer) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		writeConfigJSON(w, http.StatusBadRequest, map[string]string{"message": "配置内容格式不正确或过长"})
 		return
 	}
+	stale := func(current settings) error {
+		if input.ProfileID != nil && *input.ProfileID != current.ProfileID {
+			return errActiveChanged
+		}
+		if input.ProfileRevision != nil && *input.ProfileRevision != current.ProfileRevision {
+			return errProfileChanged
+		}
+		return nil
+	}
+	if r.URL.Path == "/api/reveal-key" {
+		// 只有已鉴权的本地网页才能按需显示当前中转的密钥。
+		s.mu.Lock()
+		current, err := s.store.Resolve(true)
+		s.mu.Unlock()
+		if conflict := stale(current); conflict != nil {
+			writeConfigJSON(w, http.StatusConflict, map[string]string{"message": conflict.Error()})
+			return
+		}
+		if input.APIURL != "" && input.APIURL != current.APIURL {
+			writeConfigJSON(w, http.StatusConflict, map[string]string{"message": errProfileChanged.Error()})
+			return
+		}
+		if err != nil {
+			writeConfigJSON(w, http.StatusBadRequest, map[string]string{"message": "无法显示已保存的密钥，请重新填写或解锁系统凭据存储"})
+			return
+		}
+		writeConfigJSON(w, http.StatusOK, map[string]string{"api_key": current.APIKey, "api_url": current.APIURL})
+		return
+	}
 	base, err := normalizeAPIBase(input.APIURL)
 	key := strings.TrimSpace(input.APIKey)
-	s.mu.Lock()
-	if err == nil && key == "" {
-		current, loadErr := s.store.Resolve(true)
-		if loadErr != nil {
-			err = errors.New("请重新填写 API 密钥")
-		} else if current.APIURL != base {
-			err = errors.New("切换 API 地址时，请重新粘贴对应服务的密钥")
-		} else {
-			key = current.APIKey
+	keepKey := key == ""
+	var expected settings
+	if err == nil && (r.URL.Path == "/api/save" || input.ProfileID != nil || input.ProfileRevision != nil || keepKey) {
+		s.mu.Lock()
+		current, loadErr := s.store.Resolve(keepKey)
+		s.mu.Unlock()
+		expected = current
+		if conflict := stale(current); conflict != nil {
+			writeConfigJSON(w, http.StatusConflict, map[string]string{"message": conflict.Error()})
+			return
+		}
+		if r.URL.Path == "/api/save" && loadErr != nil && current.Source == "local" && current.ProfileID == "" {
+			err = loadErr
+		} else if keepKey {
+			switch {
+			case loadErr != nil:
+				err = errors.New("请重新填写 API 密钥")
+			case current.APIURL != base:
+				err = errors.New("切换 API 地址时，请重新粘贴对应服务的密钥")
+			default:
+				key = current.APIKey
+			}
 		}
 	}
 	if err == nil {
 		err = validateKey(key)
 	}
 	if err != nil {
-		s.mu.Unlock()
 		writeConfigJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
 		return
 	}
-	s.mu.Unlock()
 	if r.URL.Path == "/api/save" {
 		result := checkConnection(r.Context(), base, key)
 		result.APIURL = base
@@ -233,15 +262,19 @@ func (s *configurationServer) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		s.mu.Lock()
-		err = s.store.Save(base, key)
+		err = s.store.SaveCurrent(base, key, expected, keepKey)
 		s.mu.Unlock()
 		if err != nil {
-			writeConfigJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
+			status := http.StatusBadRequest
+			if errors.Is(err, errProfileChanged) || errors.Is(err, errActiveChanged) {
+				status = http.StatusConflict
+			}
+			writeConfigJSON(w, status, map[string]string{"message": err.Error()})
 			return
 		}
 		result.Saved = true
 		if result.OK {
-			result.Message = "配置已保存，将使用 " + result.Model + "。实际生图仍以图片接口结果为准，无需重启 Codex。"
+			result.Message = "配置已保存，检测到生图模型 " + result.Model + "。实际生图仍以图片接口结果为准。"
 		} else {
 			result.Message = "配置已按你的选择保存，但尚未确认生图模型权限。\n" + result.Message
 		}
@@ -271,6 +304,7 @@ type connectionResult struct {
 	Model                string   `json:"model,omitempty"`
 	Models               []string `json:"models"`
 	ModelsChecked        bool     `json:"models_checked"`
+	ModelsStatus         string   `json:"models_status,omitempty"`
 	RequiresConfirmation bool     `json:"requires_confirmation,omitempty"`
 	Saved                bool     `json:"saved,omitempty"`
 	APIURL               string   `json:"api_url,omitempty"`
@@ -304,7 +338,7 @@ func httpResult(status int) connectionResult {
 		message = "服务拒绝访问，请检查密钥权限或联系服务商"
 	case 402:
 		message = "服务要求付费，请检查账户余额或联系服务商"
-	case 404, 405, 501:
+	case 404, 405:
 		message = "服务未提供此检测接口，仍需通过实际生图确认图片能力"
 		level = "warning"
 	case 429:
@@ -320,7 +354,11 @@ func httpResult(status int) connectionResult {
 }
 
 func checkConnection(ctx context.Context, base, key string) connectionResult {
-	ids, status, err := fetchModelList(ctx, base, key, 20*time.Second)
+	return checkConnectionWithin(ctx, base, key, 20*time.Second)
+}
+
+func checkConnectionWithin(ctx context.Context, base, key string, timeout time.Duration) connectionResult {
+	ids, status, err := fetchModelList(ctx, base, key, timeout)
 	if err != nil && status == 0 {
 		return networkResult(err)
 	}

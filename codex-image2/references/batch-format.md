@@ -1,12 +1,14 @@
-# Batch JSONL format
+# 批量任务格式
 
-Write one JSON object per line. Each job requires `prompt` and may override generation or output settings.
+每行写一个 JSON 对象。每个任务都需要 `prompt`，并可覆盖生图或输出设置。
 
 ```jsonl
-{"prompt":"A blue ceramic mug on white","out":"mug.png"}
-{"prompt":"A red paper kite in a clear sky","size":"1536x1024","quality":"low","n":2,"out":"kite.png"}
+{"prompt":"白色背景上的蓝色陶瓷杯","out":"mug.png"}
+{"prompt":"晴空中的红色纸风筝","size":"1536x1024","quality":"low","n":2,"out":"kite.png","model":"auto"}
 ```
 
-Supported fields are `prompt`, `size`, `quality`, `n`, `out`, and `model`. Relative `out` paths are resolved under `--out-dir`. Blank lines are ignored.
+支持 `prompt`、`size`、`quality`、`n`、`out` 和 `model`。相对 `out` 路径基于 `--out-dir` 解析。空行会被忽略。
 
-Use unique output names. When `n` is greater than one, the CLI adds `-1`, `-2`, and so on before the extension. The batch command prints a JSON summary and exits nonzero if any job fails.
+模型优先级为单行 `model`、显式 `--model`、当前中转保存的模型、自动发现。任一覆盖位置使用 `auto` 都会对此任务自动发现。批次固定使用启动时读取的中转设置，各行共享同一次列表查询。
+
+每个任务应使用不同的输出文件名。`n` 大于一时，程序会在扩展名前添加 `-1`、`-2` 等编号。批量命令打印 JSON 汇总，任一任务失败时返回非零退出码。

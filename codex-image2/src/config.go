@@ -13,7 +13,7 @@ import (
 	"strings"
 )
 
-var errNotConfigured = errors.New("尚未配置图片服务。请运行 configure，在本地配置页填写 API 地址和密钥，无需重启 Codex")
+var errNotConfigured = errors.New("尚未配置图片服务。请打开右侧「生图中转」，或运行 configure 打开备用配置页")
 
 type storedSecret struct {
 	Kind string `json:"kind"`
@@ -33,10 +33,15 @@ type diskConfig struct {
 }
 
 type settings struct {
-	APIURL  string
-	APIKey  string
-	Source  string
-	Storage string
+	APIURL          string
+	APIKey          string
+	ModelMode       string
+	Model           string
+	Source          string
+	Storage         string
+	ProfileID       string
+	ProfileName     string
+	ProfileRevision string
 }
 
 type configStore struct {
@@ -49,7 +54,7 @@ func defaultConfigStore() (*configStore, error) {
 	if err != nil {
 		return nil, errors.New("无法找到用户配置目录，请检查系统的用户目录设置")
 	}
-	return &configStore{path: filepath.Join(dir, "codex-image2", "config.json"), vault: platformVault{}}, nil
+	return &configStore{path: filepath.Join(dir, "codex-image2", "profiles.json"), vault: platformVault{}}, nil
 }
 
 func randomID() string {
@@ -60,41 +65,48 @@ func randomID() string {
 	return hex.EncodeToString(data[:])
 }
 
-// Keep address and key together: an existing local config never borrows an
-// environment key, and a broken local config never silently changes providers.
+// 已保存的地址和密钥成对使用。本地配置损坏时不回退到其他中转。
 func (s *configStore) Resolve(requireKey bool) (settings, error) {
-	data, err := os.ReadFile(s.path)
-	if err == nil {
-		var disk diskConfig
-		if len(data) > 64*1024 || json.Unmarshal(data, &disk) != nil || disk.Version != 1 || disk.Secret.Data == "" {
-			return settings{Source: "local"}, errors.New("本地配置损坏，请运行 configure 重新保存配置")
+	disk, exists, err := s.readProfiles()
+	if err != nil {
+		return settings{Source: "local"}, err
+	}
+	if exists {
+		index := disk.index(disk.Active)
+		if index < 0 {
+			if requireKey {
+				return settings{Source: "none"}, errNotConfigured
+			}
+			return settings{Source: "none"}, nil
 		}
-		base, err := normalizeAPIBase(disk.APIURL)
-		if err != nil {
-			return settings{Source: "local"}, errors.New("本地 API 地址无效，请运行 configure 重新配置")
+		current := disk.Profiles[index]
+		value := settings{
+			APIURL: current.APIURL, Source: "local", Storage: current.Secret.Kind,
+			ModelMode: current.ModelMode, Model: current.Model,
+			ProfileID: current.ID, ProfileName: current.Name, ProfileRevision: current.Revision,
 		}
-		value := settings{APIURL: base, Source: "local", Storage: disk.Secret.Kind}
 		if requireKey {
-			value.APIKey, err = s.vault.Open(disk.Secret)
-			if err != nil || validateKey(value.APIKey) != nil {
-				return settings{APIURL: base, Source: "local", Storage: disk.Secret.Kind}, errors.New("无法读取已保存的密钥，请解锁系统凭据存储，或运行 configure 重新填写密钥")
+			value.APIKey, err = s.openProfileKey(current)
+			if err != nil {
+				return value, err
 			}
 		}
 		return value, nil
 	}
-	if !os.IsNotExist(err) {
-		return settings{}, errors.New("无法读取本地配置，请检查用户配置目录的访问权限")
-	}
+	return resolveEnvironment(requireKey)
+}
+
+func resolveEnvironment(requireKey bool) (settings, error) {
 	key := strings.TrimSpace(os.Getenv("CODEX_API_KEY"))
 	base := strings.TrimSpace(os.Getenv("CODEX_API_URL"))
 	if base == "" {
 		base = defaultAPIURL
 	}
-	base, err = normalizeAPIBase(base)
+	base, err := normalizeAPIBase(base)
 	if err != nil {
 		return settings{Source: "environment"}, err
 	}
-	value := settings{APIURL: base, APIKey: key, Source: "environment", Storage: "environment"}
+	value := settings{APIURL: base, APIKey: key, ModelMode: modelModeAuto, Source: "environment", Storage: "environment"}
 	if key == "" {
 		value.Source = "none"
 		value.Storage = ""
@@ -119,6 +131,9 @@ func normalizeAPIBase(input string) (string, error) {
 	input = strings.TrimSpace(input)
 	if input == "" {
 		return "", errors.New("请填写 API 地址")
+	}
+	if len(input) > 2048 {
+		return "", errors.New("API 地址过长，请检查填写的网址")
 	}
 	if !strings.Contains(input, "://") {
 		input = "https://" + input
@@ -150,7 +165,11 @@ func normalizeAPIBase(input string) (string, error) {
 		u.Path += "/v1"
 	}
 	u.RawPath = ""
-	return u.String(), nil
+	base := u.String()
+	if len(base) > 2048 {
+		return "", errors.New("API 地址过长，请检查填写的网址")
+	}
+	return base, nil
 }
 
 func validateKey(key string) error {
@@ -168,30 +187,12 @@ func validateKey(key string) error {
 	return nil
 }
 
-func (s *configStore) Save(base, key string) error {
-	base, err := normalizeAPIBase(base)
-	if err != nil {
-		return err
+func (s *configStore) writeProfiles(disk profilesConfig) error {
+	data, err := json.MarshalIndent(disk, "", "  ")
+	if err != nil || len(data)+1 > maxProfilesFile {
+		return errors.New("配置过大，请移除不再使用的中转")
 	}
-	key = strings.TrimSpace(key)
-	if err := validateKey(key); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
-		return errors.New("无法创建用户配置目录，请检查目录权限")
-	}
-	secret, err := s.vault.Seal(key)
-	if err != nil {
-		return err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			s.vault.Delete(secret)
-		}
-	}()
-	data, _ := json.MarshalIndent(diskConfig{Version: 1, APIURL: base, Secret: secret}, "", "  ")
-	file, err := os.CreateTemp(filepath.Dir(s.path), ".config-*")
+	file, err := os.CreateTemp(filepath.Dir(s.path), ".profiles-*")
 	if err != nil {
 		return errors.New("无法创建配置文件，请检查目录权限")
 	}
@@ -211,15 +212,20 @@ func (s *configStore) Save(base, key string) error {
 	if err := replaceConfig(temp, s.path); err != nil {
 		return errors.New("无法保存配置文件，请检查目录权限")
 	}
-	committed = true
-	// Keychain references are immutable. Retaining older references avoids a
-	// concurrent generation losing access after reading the previous config.
 	return nil
 }
 
 func (s *configStore) Status() map[string]any {
 	value, err := s.Resolve(true)
 	result := map[string]any{"configured": err == nil, "source": value.Source, "api_url": value.APIURL, "storage": value.Storage, "config_path": s.path}
+	result["active_profile"] = value.ProfileID
+	result["profile_name"] = value.ProfileName
+	result["profile_revision"] = value.ProfileRevision
+	if value.ModelMode == "" {
+		value.ModelMode = modelModeAuto
+	}
+	result["model_mode"] = value.ModelMode
+	result["model"] = value.Model
 	if err != nil {
 		result["message"] = err.Error()
 	}

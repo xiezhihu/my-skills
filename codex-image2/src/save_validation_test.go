@@ -33,6 +33,7 @@ func TestSaveChecksPermissionsBeforeReplacingConfig(t *testing.T) {
 		{"invalid-key", `{"error":"candidate-secret-key"}`, "", 401, false, false},
 		{"forbidden", `{"error":"candidate-secret-key"}`, "", 403, false, false},
 		{"rate-limited", "", "", 429, false, false},
+		{"服务端不支持请求", "", "", http.StatusNotImplemented, false, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			s := testStore(t)
@@ -125,5 +126,119 @@ func TestMissingImageModelsAreWarnedWithoutClaimingUnsupported(t *testing.T) {
 		if result.OK || result.Level != "warning" || !result.ModelsChecked || result.Model != "" || !strings.Contains(result.Message, "gpt-image") {
 			t.Fatal("missing image permissions were silently accepted", result)
 		}
+	}
+}
+
+func TestProfileModelListReportsDiscoveryStatus(t *testing.T) {
+	const key = "fake-model-list-secret"
+	for _, tt := range []struct {
+		status int
+		body   string
+		state  string
+		models []string
+	}{
+		{200, `{"data":[{"id":"gpt-image-2"},{"id":"chat-model"},{"id":"gpt-image-2.5"},{"id":"gpt-image-2"},{"id":"gpt-image-fake-model-list-secret"}]}`, "available", []string{preferredModel, defaultModel}},
+		{200, `{"data":[{"id":"chat-model"}]}`, "empty", []string{}},
+		{200, `<html>非模型列表</html>`, "unsupported", []string{}},
+		{404, "", "unsupported", []string{}},
+		{403, key, "error", []string{}},
+		{429, "", "error", []string{}},
+		{http.StatusNotImplemented, "", "error", []string{}},
+		{503, "", "error", []string{}},
+	} {
+		t.Run(tt.state, func(t *testing.T) {
+			store := testStore(t)
+			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer "+key {
+					t.Error("检测使用了错误的地址、密钥或请求方式")
+				}
+				w.WriteHeader(tt.status)
+				_, _ = io.WriteString(w, tt.body)
+			}))
+			defer provider.Close()
+			result := store.testProfile(context.Background(), profileInput{APIURL: provider.URL, APIKey: key})
+			if result.OK != (tt.state == "available") || result.ModelsStatus != tt.state || !reflect.DeepEqual(result.Models, tt.models) {
+				t.Fatalf("模型列表或状态不正确：%+v", result)
+			}
+			if result.ModelsChecked != (tt.state == "available" || tt.state == "empty") {
+				t.Fatal("模型列表验证状态不正确")
+			}
+			data, _ := json.Marshal(result)
+			if bytes.Contains(data, []byte(key)) {
+				t.Fatal("检测结果回显了密钥")
+			}
+			if _, err := os.Stat(store.path); !os.IsNotExist(err) {
+				t.Fatal("模型检测写入了配置")
+			}
+		})
+	}
+}
+
+func TestSavingModelChoiceRequiresMatchingListOrConfirmation(t *testing.T) {
+	const key = "fake-model-save-secret"
+	for _, tt := range []struct {
+		name, mode, model string
+		providerStatus    int
+		confirm           bool
+		saved, needsAck   bool
+	}{
+		{"列表命中", modelModeListed, defaultModel, 200, false, true, false},
+		{"已下架的列表模型", modelModeListed, "gpt-image-retired", 200, true, false, false},
+		{"无法验证的列表模型", modelModeListed, defaultModel, 404, true, false, false},
+		{"未确认手填模型", modelModeManual, "vendor/custom-image", 200, false, false, true},
+		{"已确认手填模型", modelModeManual, "vendor/custom-image", 404, true, true, false},
+		{"手填密钥无权访问", modelModeManual, "vendor/custom-image", 401, true, false, false},
+		{"手填遇到服务端错误", modelModeManual, "vendor/custom-image", http.StatusNotImplemented, true, false, false},
+		{"手填内容包含凭据", modelModeManual, key, 200, true, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store := testStore(t)
+			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tt.providerStatus)
+				_, _ = io.WriteString(w, `{"data":[{"id":"gpt-image-2"}]}`)
+			}))
+			defer provider.Close()
+			result := store.saveProfile(context.Background(), profileInput{
+				Name: "待配置中转", APIURL: provider.URL, APIKey: key, ModelMode: &tt.mode,
+				Model: &tt.model, ConfirmUnverified: tt.confirm,
+			})
+			if result.Saved != tt.saved || result.RequiresConfirmation != tt.needsAck {
+				t.Fatalf("模型保存状态不正确：%+v", result)
+			}
+			if !tt.saved {
+				if _, err := os.Stat(store.path); !os.IsNotExist(err) {
+					t.Fatal("无效或未确认的模型写入了配置")
+				}
+				return
+			}
+			current, err := store.Resolve(true)
+			if err != nil || current.ModelMode != tt.mode || current.Model != tt.model || current.APIKey != key {
+				t.Fatal("模型或凭据未写入配置", err)
+			}
+			if tt.mode == modelModeManual && (result.Level != "warning" || result.OK) {
+				t.Fatal("手填模型错误标记为已验证")
+			}
+		})
+	}
+}
+
+func TestInterruptedModelListBlocksSave(t *testing.T) {
+	store := testStore(t)
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		_, _ = io.WriteString(w, `{"data":[`)
+	}))
+	defer provider.Close()
+	input := profileInput{
+		Name: "网络错误中转", APIURL: provider.URL, APIKey: "fake-network-test-key", ConfirmUnverified: true,
+	}
+	if result := store.testProfile(context.Background(), input); result.ModelsStatus != "error" {
+		t.Fatal("中断的模型列表被识别为可确认的警告", result.Message)
+	}
+	if result := store.saveProfile(context.Background(), input); result.Saved || result.RequiresConfirmation || result.Level != "error" {
+		t.Fatal("网络错误未阻止保存", result.Message)
+	}
+	if _, err := os.Stat(store.path); !os.IsNotExist(err) {
+		t.Fatal("网络错误时写入了配置")
 	}
 }

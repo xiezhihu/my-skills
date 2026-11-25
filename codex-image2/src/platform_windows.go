@@ -3,9 +3,11 @@ package main
 import (
 	"encoding/base64"
 	"errors"
+	"os"
 	"os/exec"
 	"runtime"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -22,6 +24,7 @@ var (
 	kernel32      = syscall.NewLazyDLL("kernel32.dll")
 	localFree     = kernel32.NewProc("LocalFree")
 	moveFileEx    = kernel32.NewProc("MoveFileExW")
+	lockFileEx    = kernel32.NewProc("LockFileEx")
 )
 
 func dpapi(data []byte, decrypt bool) ([]byte, error) {
@@ -76,11 +79,31 @@ func replaceConfig(from, to string) error {
 	if err != nil {
 		return err
 	}
-	ok, _, callErr := moveFileEx.Call(uintptr(unsafe.Pointer(fromPtr)), uintptr(unsafe.Pointer(toPtr)), 1|8)
-	if ok == 0 {
-		return callErr
+	for i := 0; ; i++ {
+		ok, _, callErr := moveFileEx.Call(uintptr(unsafe.Pointer(fromPtr)), uintptr(unsafe.Pointer(toPtr)), 1|8)
+		if ok != 0 {
+			return nil
+		}
+		// Windows 上一个正在读取旧配置的进程可能短暂阻止替换。
+		if callErr != syscall.Errno(32) || i >= 7 {
+			return callErr
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	return nil
+}
+
+func tryConfigLock(f *os.File) (bool, error) {
+	var offset syscall.Overlapped
+	// 排他锁并立即返回，避免一个配置窗口阻塞另一个窗口。
+	ok, _, callErr := lockFileEx.Call(f.Fd(), 1|2, 0, 1, 0, uintptr(unsafe.Pointer(&offset)))
+	runtime.KeepAlive(f)
+	if ok == 0 {
+		if callErr == syscall.Errno(33) {
+			return false, nil
+		}
+		return false, callErr
+	}
+	return true, nil
 }
 
 func detach(cmd *exec.Cmd) {

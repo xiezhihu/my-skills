@@ -42,7 +42,7 @@ func testStore(t *testing.T) *configStore {
 	t.Helper()
 	t.Setenv("CODEX_API_KEY", "")
 	t.Setenv("CODEX_API_URL", "")
-	return &configStore{path: filepath.Join(t.TempDir(), "settings", "config.json"), vault: &memoryVault{keys: map[string]string{}}}
+	return &configStore{path: filepath.Join(t.TempDir(), "settings", "profiles.json"), vault: &memoryVault{keys: map[string]string{}}}
 }
 
 func TestNormalizeAPIAddress(t *testing.T) {
