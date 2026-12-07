@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "1e89c94c-1083-4246-bddb-0c64807f47a5",
+  "path": "genre-design",
+  "path_key": "genre-design",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/bunhine0452/ai-game-designer",
+    "subpath": "plugins\\game-designer\\skills\\genre-design",
+    "branch": null
+  }
+}

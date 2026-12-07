@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "0d906969-8b0c-4b1e-823a-95d6a6898433",
+  "path": "balance-economy",
+  "path_key": "balance-economy",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/bunhine0452/ai-game-designer",
+    "subpath": "plugins\\game-designer\\skills\\balance-economy",
+    "branch": null
+  }
+}

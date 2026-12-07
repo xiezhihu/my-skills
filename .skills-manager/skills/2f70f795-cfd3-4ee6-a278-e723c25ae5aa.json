@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "2f70f795-cfd3-4ee6-a278-e723c25ae5aa",
+  "path": "game-systems-design",
+  "path_key": "game-systems-design",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/Muratovnik/gamedesign-skills",
+    "subpath": "skills\\game-systems-design",
+    "branch": null
+  }
+}

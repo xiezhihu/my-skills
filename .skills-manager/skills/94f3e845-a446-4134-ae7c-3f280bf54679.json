@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "94f3e845-a446-4134-ae7c-3f280bf54679",
+  "path": "game-world-narrative-design",
+  "path_key": "game-world-narrative-design",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/Muratovnik/gamedesign-skills",
+    "subpath": "skills\\game-world-narrative-design",
+    "branch": null
+  }
+}

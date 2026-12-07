@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "5cad9368-228a-4e47-803e-cdae696a771b",
+  "path": "gdd-art-direction",
+  "path_key": "gdd-art-direction",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/bunhine0452/ai-game-designer",
+    "subpath": "plugins\\game-designer\\skills\\gdd-art-direction",
+    "branch": null
+  }
+}

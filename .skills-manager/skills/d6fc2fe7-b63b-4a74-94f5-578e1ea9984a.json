@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "d6fc2fe7-b63b-4a74-94f5-578e1ea9984a",
+  "path": "design-review",
+  "path_key": "design-review",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/bunhine0452/ai-game-designer",
+    "subpath": "plugins\\game-designer\\skills\\design-review",
+    "branch": null
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "ae640b53-186f-4527-bf32-0b128f705660",
+  "path": "game-information-design",
+  "path_key": "game-information-design",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/Muratovnik/gamedesign-skills",
+    "subpath": "skills\\game-information-design",
+    "branch": null
+  }
+}

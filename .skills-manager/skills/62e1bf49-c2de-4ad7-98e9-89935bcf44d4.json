@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "62e1bf49-c2de-4ad7-98e9-89935bcf44d4",
+  "path": "gameplay-design",
+  "path_key": "gameplay-design",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/Muratovnik/gamedesign-skills",
+    "subpath": "skills\\gameplay-design",
+    "branch": null
+  }
+}

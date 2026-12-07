@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "9aa912f3-0b70-4643-a2fd-12b8a66e8c8c",
+  "path": "playable-prototype",
+  "path_key": "playable-prototype",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/bunhine0452/ai-game-designer",
+    "subpath": "plugins\\game-designer\\skills\\playable-prototype",
+    "branch": null
+  }
+}

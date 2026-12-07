@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "skill_id": "807b99a8-082d-4a9e-83c2-fa69ca2d740a",
+  "path": "fun-curve",
+  "path_key": "fun-curve",
+  "enabled": true,
+  "tags": [],
+  "source": {
+    "type": "git",
+    "ref": "https://github.com/bunhine0452/ai-game-designer",
+    "subpath": "plugins\\game-designer\\skills\\fun-curve",
+    "branch": null
+  }
+}
