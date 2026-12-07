@@ -8,9 +8,9 @@
     "PPT生成"
   ],
   "source": {
-    "type": "local",
-    "ref": null,
-    "subpath": null,
-    "branch": null
+    "type": "git",
+    "ref": "https://github.com/hugohe3/ppt-master/tree/v6.11.0/skills/ppt-master",
+    "subpath": "skills/ppt-master",
+    "branch": "v6.11.0"
   }
 }
